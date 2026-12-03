@@ -25,3 +25,37 @@ INNER JOIN msdb.dbo.backupmediafamily bmf
 WHERE bmf.physical_device_name LIKE 
       'https://%.blob.core.windows.net/%'
 ORDER BY rh.restore_date DESC;
+
+
+USE master;
+GO
+
+SELECT
+    major_resource_id AS DatabaseName,
+    operation AS Operation,
+    state_desc AS Status,
+    percent_complete AS PercentComplete,
+    start_time AS StartTime,
+    last_modify_time AS EndTimeOrLastUpdate,
+    DATEDIFF(MINUTE, start_time, last_modify_time) AS DurationMinutes,
+    error_code,
+    error_desc
+FROM sys.dm_operation_status
+WHERE operation LIKE '%RESTORE%'
+ORDER BY start_time DESC;
+
+SELECT
+    rh.destination_database_name AS DatabaseName,
+    rh.restore_date AS RestoreDate,
+    rh.user_name AS RestoredBy,
+    rh.restore_type AS RestoreType,
+    bs.database_name AS SourceDatabase,
+    bs.backup_start_date AS BackupStartDate,
+    bs.backup_finish_date AS BackupFinishDate,
+    bmf.physical_device_name AS BackupPath
+FROM msdb.dbo.restorehistory rh
+LEFT JOIN msdb.dbo.backupset bs
+    ON rh.backup_set_id = bs.backup_set_id
+LEFT JOIN msdb.dbo.backupmediafamily bmf
+    ON bs.media_set_id = bmf.media_set_id
+ORDER BY rh.restore_date DESC;
