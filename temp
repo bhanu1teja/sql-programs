@@ -1,1 +1,27 @@
 
+--resore  history
+
+SELECT
+    rh.destination_database_name AS DatabaseName,
+    bs.database_name AS SourceDatabase,
+    rh.restore_date AS RestoreDate,
+    rh.user_name AS RestoredBy,
+    CASE rh.restore_type
+        WHEN 'D' THEN 'Full Database'
+        WHEN 'I' THEN 'Differential'
+        WHEN 'L' THEN 'Transaction Log'
+        WHEN 'F' THEN 'File'
+        ELSE rh.restore_type
+    END AS RestoreType,
+    bs.backup_start_date AS BackupStartDate,
+    bs.backup_finish_date AS BackupFinishDate,
+    bmf.physical_device_name AS BackupURL,
+    rh.recovery AS WithRecovery
+FROM msdb.dbo.restorehistory rh
+INNER JOIN msdb.dbo.backupset bs
+    ON rh.backup_set_id = bs.backup_set_id
+INNER JOIN msdb.dbo.backupmediafamily bmf
+    ON bs.media_set_id = bmf.media_set_id
+WHERE bmf.physical_device_name LIKE 
+      'https://%.blob.core.windows.net/%'
+ORDER BY rh.restore_date DESC;
