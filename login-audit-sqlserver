@@ -1,1 +1,300 @@
+/*==============================================================================
+  Migration_Login_Audit  -  SQL Server 2012                              v2
+  ------------------------------------------------------------------------------
+  Logs NEW physical connections only (pooled-connection reuse is not logged).
 
+  Changes from v1:
+    - XE predicate is_cached = 0  -> only new connections, far less data
+    - database name from the always-collected database_id field (no dependency
+      on collect_database_name), server name filled at load time (no action)
+    - loader reads only events after the last loaded file/offset, outside the
+      transaction; falls back to a full read + de-dup if that file rolled off
+    - setup is re-runnable; an old session without the filter is replaced
+    - loader is a stored procedure run by an Agent job every 5 minutes
+    - summary view: one row per login / host / app / database
+
+  Run the whole script once as sysadmin. Safe to run again.
+  CONFIG: folder D:\SQLAudit (section 1, two places), database ScratchDB
+          (find/replace if that database is ever cleaned out or rebuilt).
+==============================================================================*/
+SET NOCOUNT ON;
+GO
+
+/*------------------------------------------------------------------------------
+  1. XE session: new connections only
+------------------------------------------------------------------------------*/
+USE master;
+GO
+
+EXEC master.sys.xp_create_subdir N'D:\SQLAudit';      -- CONFIG: no error if it exists
+GO
+
+-- Replace a session created by v1 (it had no is_cached filter)
+IF EXISTS (SELECT 1
+           FROM   sys.server_event_sessions       AS s
+           JOIN   sys.server_event_session_events AS e
+                  ON e.event_session_id = s.event_session_id
+           WHERE  s.name = N'Migration_Login_Audit'
+             AND  e.name = N'login'
+             AND  ISNULL(e.predicate, N'') NOT LIKE N'%is_cached%')
+    DROP EVENT SESSION [Migration_Login_Audit] ON SERVER;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'Migration_Login_Audit')
+BEGIN
+    CREATE EVENT SESSION [Migration_Login_Audit]
+    ON SERVER
+    ADD EVENT sqlserver.login
+    (
+        ACTION
+        (
+            sqlserver.server_principal_name,
+            sqlserver.nt_username,
+            sqlserver.client_hostname,
+            sqlserver.client_app_name,
+            sqlserver.session_id
+        )
+        WHERE ([is_cached] = (0))      -- new physical connections only
+    )
+    ADD TARGET package0.event_file
+    (
+        SET filename           = N'D:\SQLAudit\Migration_Login_Audit.xel',   -- CONFIG
+            max_file_size      = (20),
+            max_rollover_files = (5)
+    )
+    WITH
+    (
+        MAX_MEMORY            = 4096 KB,
+        EVENT_RETENTION_MODE  = ALLOW_MULTIPLE_EVENT_LOSS,   -- never slows logins
+        MAX_DISPATCH_LATENCY  = 30 SECONDS,
+        TRACK_CAUSALITY       = OFF,
+        STARTUP_STATE         = ON
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'Migration_Login_Audit')
+    ALTER EVENT SESSION [Migration_Login_Audit] ON SERVER STATE = START;
+GO
+
+/*------------------------------------------------------------------------------
+  2. Audit table
+------------------------------------------------------------------------------*/
+USE [ScratchDB];
+GO
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF OBJECT_ID(N'dbo.Migration_Login_Audit', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Migration_Login_Audit
+    (
+        AuditID       bigint IDENTITY(1,1) PRIMARY KEY,
+        ServerName    nvarchar(128),
+        LoginName     nvarchar(128),
+        WindowsUser   nvarchar(256),
+        HostName      nvarchar(256),
+        ProgramName   nvarchar(256),
+        DatabaseName  nvarchar(128),
+        SessionID     int,
+        LoginTimeUTC  datetime2(7),
+        XEFileName    nvarchar(260) NOT NULL,
+        XEFileOffset  bigint        NOT NULL,
+        LoadedTimeUTC datetime2(7)  NOT NULL DEFAULT SYSUTCDATETIME()
+    );
+
+    CREATE NONCLUSTERED INDEX IX_Migration_Login_Audit_XEFile
+        ON dbo.Migration_Login_Audit (XEFileName, XEFileOffset);
+END;
+GO
+
+-- One-off, only if v1 already loaded data (its table has an IsCached column):
+-- DELETE FROM dbo.Migration_Login_Audit WHERE IsCached = 1;
+
+/*------------------------------------------------------------------------------
+  3. Loader
+------------------------------------------------------------------------------*/
+IF OBJECT_ID(N'dbo.usp_Migration_Login_Audit_Load', N'P') IS NOT NULL
+    DROP PROCEDURE dbo.usp_Migration_Login_Audit_Load;
+GO
+CREATE PROCEDURE dbo.usp_Migration_Login_Audit_Load
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @LockResult int,
+            @File       nvarchar(260),
+            @Pattern    nvarchar(260),
+            @LastFile   nvarchar(260),
+            @LastOffset bigint,
+            @Rows       int = 0;
+
+    -- One loader at a time
+    EXEC @LockResult = sys.sp_getapplock
+         @Resource    = N'Migration_Login_Audit_Load',
+         @LockMode    = 'Exclusive',
+         @LockOwner   = 'Session',
+         @LockTimeout = 0;
+
+    IF @LockResult < 0
+    BEGIN
+        RAISERROR(N'Audit loader is already running - skipped.', 10, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    BEGIN TRY
+        -- File path comes from the session definition: one place to change it
+        SELECT  @File = CAST(f.value AS nvarchar(260))
+        FROM    sys.server_event_sessions        AS s
+        JOIN    sys.server_event_session_targets AS t
+                ON t.event_session_id = s.event_session_id
+        JOIN    sys.server_event_session_fields  AS f
+                ON  f.event_session_id = s.event_session_id
+                AND f.object_id        = t.target_id
+        WHERE   s.name = N'Migration_Login_Audit'
+          AND   t.name = N'event_file'
+          AND   f.name = N'filename';
+
+        IF @File IS NULL
+            THROW 50001, N'XE session Migration_Login_Audit not found.', 1;
+
+        SET @Pattern = LEFT(@File, LEN(@File) - 4) + N'*.xel';   -- ...\Migration_Login_Audit*.xel
+
+        -- Where the last load stopped
+        SELECT TOP (1)
+                @LastFile   = XEFileName,
+                @LastOffset = XEFileOffset
+        FROM    dbo.Migration_Login_Audit
+        ORDER BY XEFileName DESC, XEFileOffset DESC;
+
+        CREATE TABLE #NewLoginEvents
+        (
+            file_name   nvarchar(260) NOT NULL,
+            file_offset bigint        NOT NULL,
+            EventData   xml           NULL
+        );
+
+        -- Read OUTSIDE the transaction, so a read error can fall back cleanly
+        BEGIN TRY
+            INSERT  #NewLoginEvents (file_name, file_offset, EventData)
+            SELECT  file_name, file_offset, CAST(event_data AS xml)
+            FROM    sys.fn_xe_file_target_read_file(@Pattern, NULL, @LastFile, @LastOffset)
+            WHERE   object_name = N'login';
+        END TRY
+        BEGIN CATCH
+            -- Last loaded file has rolled off disk: read all files, skip what is loaded
+            INSERT  #NewLoginEvents (file_name, file_offset, EventData)
+            SELECT  X.file_name, X.file_offset, CAST(X.event_data AS xml)
+            FROM    sys.fn_xe_file_target_read_file(@Pattern, NULL, NULL, NULL) AS X
+            WHERE   X.object_name = N'login'
+              AND   NOT EXISTS (SELECT 1
+                                FROM   dbo.Migration_Login_Audit AS A
+                                WHERE  A.XEFileName   = X.file_name
+                                  AND  A.XEFileOffset = X.file_offset);
+        END CATCH;
+
+        BEGIN TRANSACTION;
+
+            INSERT INTO dbo.Migration_Login_Audit
+                   (ServerName, LoginName, WindowsUser, HostName, ProgramName,
+                    DatabaseName, SessionID, LoginTimeUTC, XEFileName, XEFileOffset)
+            SELECT  @@SERVERNAME,
+                    EventData.value('(event/action[@name="server_principal_name"]/value)[1]', 'nvarchar(128)'),
+                    EventData.value('(event/action[@name="nt_username"]/value)[1]',           'nvarchar(256)'),
+                    EventData.value('(event/action[@name="client_hostname"]/value)[1]',       'nvarchar(256)'),
+                    EventData.value('(event/action[@name="client_app_name"]/value)[1]',       'nvarchar(256)'),
+                    DB_NAME(EventData.value('(event/data[@name="database_id"]/value)[1]',     'int')),
+                    EventData.value('(event/action[@name="session_id"]/value)[1]',            'int'),
+                    EventData.value('(event/@timestamp)[1]',                                  'datetime2(7)'),
+                    file_name,
+                    file_offset
+            FROM    #NewLoginEvents
+            -- old v1 files may still hold pooled-reuse events: skip them
+            WHERE   ISNULL(EventData.value('(event/data[@name="is_cached"]/value)[1]', 'varchar(5)'), 'false')
+                        NOT IN ('true', '1');
+
+            SET @Rows = @@ROWCOUNT;
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        EXEC sys.sp_releaseapplock @Resource = N'Migration_Login_Audit_Load', @LockOwner = 'Session';
+        THROW;
+    END CATCH;
+
+    EXEC sys.sp_releaseapplock @Resource = N'Migration_Login_Audit_Load', @LockOwner = 'Session';
+
+    SELECT @Rows AS NewEventsLoaded;
+END;
+GO
+
+/*------------------------------------------------------------------------------
+  4. Summary for the migration: one row per login / host / app / database
+------------------------------------------------------------------------------*/
+IF OBJECT_ID(N'dbo.vw_Migration_Login_Summary', N'V') IS NOT NULL
+    DROP VIEW dbo.vw_Migration_Login_Summary;
+GO
+CREATE VIEW dbo.vw_Migration_Login_Summary
+AS
+SELECT  LoginName,
+        HostName,
+        ProgramName,
+        DatabaseName,
+        COUNT_BIG(*)      AS Connections,
+        MIN(LoginTimeUTC) AS FirstSeenUTC,
+        MAX(LoginTimeUTC) AS LastSeenUTC
+FROM    dbo.Migration_Login_Audit
+GROUP BY LoginName, HostName, ProgramName, DatabaseName;
+GO
+
+/*------------------------------------------------------------------------------
+  5. Agent job: load every 5 minutes
+------------------------------------------------------------------------------*/
+USE msdb;
+GO
+DECLARE @job_name sysname = N'DBA - Migration Login Audit Load',
+        @owner    sysname = SUSER_SNAME(0x01),        -- sa, even if renamed
+        @job_id   uniqueidentifier;
+
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = @job_name)
+    EXEC msdb.dbo.sp_delete_job @job_name = @job_name, @delete_unused_schedule = 1;
+
+EXEC msdb.dbo.sp_add_job
+     @job_name         = @job_name,
+     @owner_login_name = @owner,
+     @description      = N'Loads new-connection login events from XE into ScratchDB.dbo.Migration_Login_Audit.',
+     @job_id           = @job_id OUTPUT;
+
+EXEC msdb.dbo.sp_add_jobstep
+     @job_id        = @job_id,
+     @step_name     = N'Load XE login events',
+     @subsystem     = N'TSQL',
+     @database_name = N'ScratchDB',
+     @command       = N'SET QUOTED_IDENTIFIER ON; EXEC dbo.usp_Migration_Login_Audit_Load;';
+
+EXEC msdb.dbo.sp_add_jobschedule
+     @job_id               = @job_id,
+     @name                 = N'Every 5 minutes',
+     @freq_type            = 4,
+     @freq_interval        = 1,
+     @freq_subday_type     = 4,
+     @freq_subday_interval = 5,
+     @active_start_time    = 0;
+
+EXEC msdb.dbo.sp_add_jobserver @job_id = @job_id, @server_name = N'(local)';
+GO
+
+/*------------------------------------------------------------------------------
+  6. First load now
+------------------------------------------------------------------------------*/
+USE [ScratchDB];
+GO
+EXEC dbo.usp_Migration_Login_Audit_Load;
+GO
+
+-- Check:
+-- SELECT * FROM dbo.vw_Migration_Login_Summary ORDER BY LoginName, HostName, ProgramName;
