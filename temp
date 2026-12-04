@@ -1,10 +1,23 @@
-az storage blob list `
-    --account-name $StorageAccount `
-    --container-name $Container `
-    --auth-mode key `
-    --num-results "*" `
-    --query "[?contains(name, '$SearchText')].name" `
-    --output tsv |
-    ForEach-Object {
-        "https://$StorageAccount.blob.core.windows.net/$Container/$_"
-    }
+USE [YourDatabase];
+GO
+
+CREATE USER [YourLogin] FOR LOGIN [YourLogin];
+GO
+
+-- Read and write data
+ALTER ROLE db_datareader ADD MEMBER [YourLogin];
+ALTER ROLE db_datawriter ADD MEMBER [YourLogin];
+
+-- Execute stored procedures
+GRANT EXECUTE TO [YourLogin];
+
+-- View object definitions
+GRANT VIEW DEFINITION TO [YourLogin];
+
+-- Create stored procedures and views
+GRANT CREATE PROCEDURE TO [YourLogin];
+GRANT CREATE VIEW TO [YourLogin];
+
+-- Create and modify objects within dbo schema
+GRANT ALTER ON SCHEMA::dbo TO [YourLogin];
+GO
