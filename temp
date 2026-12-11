@@ -1,66 +1,19 @@
-DECLARE @user sysname = N'YourUser';   -- name as in sys.database_principals
+USE [YourDatabase];
+GO
 
-IF OBJECT_ID('tempdb..#p') IS NOT NULL DROP TABLE #p;
+-- Create the database user if it isn't there yet (the login must already exist)
+IF USER_ID(N'YourUser') IS NULL
+    CREATE USER [YourUser] FOR LOGIN [YourUser];
 
--- The user + every role it belongs to (nested), + public
-WITH p AS (
-    SELECT principal_id, name, CAST(name AS nvarchar(4000)) AS granted_via
-    FROM sys.database_principals WHERE name = @user
-    UNION ALL
-    SELECT principal_id, name, CAST(@user + N' -> public' AS nvarchar(4000))
-    FROM sys.database_principals WHERE name = N'public'
-    UNION ALL
-    SELECT r.principal_id, r.name, CAST(p.granted_via + N' -> ' + r.name AS nvarchar(4000))
-    FROM p
-    JOIN sys.database_role_members rm ON rm.member_principal_id = p.principal_id
-    JOIN sys.database_principals r    ON r.principal_id = rm.role_principal_id
-)
-SELECT * INTO #p FROM p;
+-- Read and write on all tables and views
+ALTER ROLE db_datareader ADD MEMBER [YourUser];
+ALTER ROLE db_datawriter ADD MEMBER [YourUser];
 
--- 1) Role memberships
-SELECT p.granted_via, p.name AS role_name, dp.is_fixed_role
-FROM #p p
-JOIN sys.database_principals dp ON dp.principal_id = p.principal_id
-WHERE dp.type = 'R'
-ORDER BY p.granted_via;
+-- Execute on all procedures and scalar functions
+IF DATABASE_PRINCIPAL_ID(N'db_executor') IS NULL
+    CREATE ROLE db_executor;
+GRANT EXECUTE TO db_executor;
+ALTER ROLE db_executor ADD MEMBER [YourUser];
+GO
 
--- 2) Explicit GRANT / DENY on the user and all its roles
-SELECT  p.granted_via,
-        perm.state_desc  AS state,
-        perm.permission_name,
-        perm.class_desc,
-        CASE perm.class
-            WHEN 0 THEN QUOTENAME(DB_NAME())
-            WHEN 1 THEN QUOTENAME(SCHEMA_NAME(o.schema_id)) + N'.' + QUOTENAME(o.name)
-                        + ISNULL(N'.' + QUOTENAME(c.name), N'')
-            WHEN 3 THEN QUOTENAME(SCHEMA_NAME(perm.major_id))
-            WHEN 4 THEN QUOTENAME(USER_NAME(perm.major_id))
-            WHEN 6 THEN QUOTENAME(TYPE_NAME(perm.major_id))
-            ELSE CAST(perm.major_id AS nvarchar(20))
-        END              AS securable,
-        o.type_desc      AS object_type,
-        USER_NAME(perm.grantor_principal_id) AS grantor
-FROM #p p
-JOIN sys.database_permissions perm ON perm.grantee_principal_id = p.principal_id
-LEFT JOIN sys.objects o ON perm.class = 1 AND o.object_id = perm.major_id
-LEFT JOIN sys.columns c ON perm.class = 1 AND c.object_id = perm.major_id
-                       AND c.column_id = perm.minor_id
-ORDER BY securable, perm.permission_name, p.granted_via;
-
--- 3) Effective permissions (includes fixed roles, DENY applied)
-EXECUTE AS USER = @user;   -- needs IMPERSONATE; db_owner/sysadmin have it
-
-SELECT permission_name
-FROM fn_my_permissions(NULL, 'DATABASE')
-ORDER BY permission_name;
-
-SELECT s.name AS [schema], o.name AS object_name, o.type_desc, x.permission_name
-FROM sys.objects o
-JOIN sys.schemas s ON s.schema_id = o.schema_id
-CROSS APPLY fn_my_permissions(QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), 'OBJECT') x
-WHERE o.is_ms_shipped = 0
-  AND o.type IN ('U','V','P','FN','IF','TF','SN')
-  AND x.subentity_name = N''        -- drop this filter to see column-level rows
-ORDER BY s.name, o.name, x.permission_name;
-
-REVERT;
+GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE TO [YourUser];
