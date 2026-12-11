@@ -1,4 +1,2 @@
-USE AppDB;
-EXECUTE AS USER = 'app_user';
-SELECT permission_name FROM fn_my_permissions(NULL, 'DATABASE');
-REVERT;
+GRANT ALTER ON SCHEMA::dbo TO [app_user];   -- or ON OBJECT::dbo.TableX for specific tables
+GRANT CREATE TABLE TO [app_user];           -- only if it creates tables
