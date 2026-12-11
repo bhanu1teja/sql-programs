@@ -1,19 +1,4 @@
-USE [YourDatabase];
-GO
-
--- Create the database user if it isn't there yet (the login must already exist)
-IF USER_ID(N'YourUser') IS NULL
-    CREATE USER [YourUser] FOR LOGIN [YourUser];
-
--- Read and write on all tables and views
-ALTER ROLE db_datareader ADD MEMBER [YourUser];
-ALTER ROLE db_datawriter ADD MEMBER [YourUser];
-
--- Execute on all procedures and scalar functions
-IF DATABASE_PRINCIPAL_ID(N'db_executor') IS NULL
-    CREATE ROLE db_executor;
-GRANT EXECUTE TO db_executor;
-ALTER ROLE db_executor ADD MEMBER [YourUser];
-GO
-
-GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE TO [YourUser];
+USE AppDB;
+EXECUTE AS USER = 'app_user';
+SELECT permission_name FROM fn_my_permissions(NULL, 'DATABASE');
+REVERT;
